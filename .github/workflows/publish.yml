@@ -8,9 +8,10 @@ on:
         required: false
         default: ""
   schedule:
-    # 每 5 分钟一次（GitHub 允许的最短间隔）
-    # 注意：这个粒度无法避开整点，整点那次可能被排队延迟（无害，构建是幂等的）
-    - cron: "*/5 * * * *"
+    # 每 2 小时一次。
+    # 曾经写的是 */5，但公开仓库的高频 cron 会被 GitHub 大幅丢弃/延迟
+    # （实测每天只跑到 3~4 次），写 5 分钟并不会更快，只会更容易被限流。
+    - cron: "0 */2 * * *"
 
 permissions:
   contents: read
@@ -137,3 +138,32 @@ jobs:
           got="$(docker run --rm "$image" dsh -V)"
           echo "镜像内=$got 期望=$want"
           [ "$got" = "$want" ] || { echo "::error::版本不一致"; exit 1; }
+
+  # ⑦ 保活：public 仓库连续 60 天没有提交时，GitHub 会自动停用 schedule
+  #    （本工作流 2026-11-28 就是因为「最后提交 2026-09-29 满 60 天」被静默停用，
+  #     导致之后的 0.3.0-rc.1 一次都没有被构建）。
+  #    这里在「距上次提交满 30 天」时补一次空提交，把 60 天计时清零。
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: 距上次提交满 30 天则补一次空提交
+        run: |
+          set -euo pipefail
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          days=$(( (now - last) / 86400 ))
+          echo "距上次提交：${days} 天（阈值 30 天）"
+          if [ "$days" -lt 30 ]; then
+            echo "未到阈值，跳过"
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keepalive $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push origin HEAD:main
